@@ -1,0 +1,57 @@
+# Fly.io deployment of the Streamable HTTP transport, sized for one user.
+#
+# No `app` or `primary_region` here: pass them when deploying, so this file
+# carries no deployment's name or location:
+#
+#   fly apps create <app>
+#   fly volumes create garmin_tokens --app <app> --region <region> --size 1
+#   fly secrets set --app <app> GARMIN_MCP_HTTP_TOKEN="$(openssl rand -hex 32)"
+#   fly deploy --app <app> --primary-region <region> --ha=false
+#
+# --ha=false: a first deploy otherwise creates two Machines; one volume can
+# attach to only one of them, and the tokens on it exist only once.
+#
+# Garmin login uses OAuth tokens only (no GARMIN_EMAIL/PASSWORD secrets): put
+# the files `garmin-mcp-auth` writes to ~/.garminconnect on the volume, e.g.
+# with `fly ssh sftp shell`, then `fly machine restart`.
+
+# Headroom for parsing large FIT files on the smallest Machine.
+swap_size_mb = 256
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  GARMIN_MCP_TRANSPORT = "streamable-http"
+  GARMIN_MCP_HOST = "0.0.0.0"
+  GARMIN_MCP_PORT = "8000"
+  # Required for scale-to-zero: a stopped Machine loses in-memory MCP sessions,
+  # so a stateful client would get "Session not found" after every idle stop.
+  GARMIN_MCP_STATELESS_HTTP = "true"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  # Scale to zero: the Machine bills only while running, and the first request
+  # after an idle stop waits for boot plus a token login.
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    # /healthz rather than /readyz: /readyz is 503 while Garmin login is pending
+    # or failed, and a failing check would block deploys on a Garmin outage.
+    method = "GET"
+    path = "/healthz"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "15s"
+
+# Default token path of the image's root user (token_utils: ~/.garminconnect).
+[mounts]
+  source = "garmin_tokens"
+  destination = "/root/.garminconnect"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
